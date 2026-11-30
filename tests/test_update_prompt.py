@@ -165,6 +165,9 @@ def main():
         check("--test-dialog shows the dialog", True, "hyprland-dialog" in f.calls)
         check("  and never installs", False, "omarchy-launch-floating-terminal-with-presentation" in f.calls)
         check("  and does not count as today's check", False, up.asked_today(TODAY))
+        check("  counts only its sample packages, not its note", True,
+              f.dialog_text.startswith("6 updates waiting"))
+        check("  still says nothing will be installed", True, "nothing will be installed" in f.dialog_text)
 
     with tempfile.TemporaryDirectory() as state:
         up = load(state)
