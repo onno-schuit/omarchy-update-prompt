@@ -7,6 +7,8 @@ machine. If there are, it asks in a small dialog whether you'd like to install t
   password. Nothing is installed without it.
 - **Not now** (or closing the dialog) means it asks again tomorrow.
 
+![The dialog update-prompt shows when updates are waiting (here its test version, with sample packages)](docs/dialog.png)
+
 Security fixes only protect you once they're installed; this makes sure you're asked, without having to remember.
 
 ## How it works
