@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""update-prompt: once a day, ask in a dialog whether to install pending system updates on Omarchy.
+
+Nothing is installed without the user's answer and password.
+
+Run hourly by update-prompt.timer, but it checks once a day and asks at most once a day; the hourly
+runs only catch the first moment the machine is on and unlocked:
+- nothing pending (official repositories through `checkupdates`, which syncs into a temporary database and
+  never touches the system's; AUR packages through `yay -Qua`): nothing happens;
+- updates pending: a floating dialog (hyprland-dialog) lists them with "Install now" / "Not now";
+- "Install now": Omarchy's own update (`omarchy-update`) opens in Omarchy's floating terminal, where the
+  password is typed and the reboot question at the end stays the user's;
+- "Not now", or the dialog closed: asked again the next day.
+Skipped while the screen is locked (hyprlock) or while an update or another prompt is running, and when
+the check fails (offline): those do not count as today's check, so the next hourly run tries again.
+
+Usage: update-prompt            the timer's run
+       update-prompt --now      ask now, even if already asked today (still only when updates are pending)
+       update-prompt --check    print the pending updates, ask nothing
+       update-prompt --test-dialog   show the dialog with sample entries, print the answer, install nothing
+       update-prompt --test-install  the same dialog, but "Install now" really opens omarchy-update in the
+                                     floating terminal (which asks "Continue?" before it does anything)
+State: ~/.local/state/update-prompt/last-asked (date of the last completed check, with or without a question).
+"""
+
+import datetime
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import textwrap
+import time
+
+STATE_DIR = os.environ.get("UPDATE_PROMPT_STATE",
+                           os.path.join(os.path.expanduser("~"), ".local/state/update-prompt"))
+INSTALL, LATER = "Install now", "Not now"
+SHOWN = 15  # packages listed in the dialog; the rest as "and N more"
+
+
+def run(cmd, timeout=300):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("update-prompt: %s: %s" % (cmd[0], exc), file=sys.stderr)
+        return None, ""
+    if r.returncode not in (0, 1, 2) or (r.returncode == 1 and cmd[0] == "checkupdates"):
+        print("update-prompt: %s exit %s: %s" % (cmd[0], r.returncode, r.stderr.strip()[:500]), file=sys.stderr)
+    return r.returncode, r.stdout
+
+
+def pending(run=run):
+    """Pending updates as 'name old -> new' lines, or None when the check itself failed."""
+    code, out = run(["checkupdates", "--nocolor"])
+    if code not in (0, 2):          # checkupdates: 0 = updates, 2 = none, anything else = failed
+        return None
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    code, out = run(["yay", "-Qua"], timeout=120)
+    if code == 0:
+        lines += [l.strip() + " (AUR)" for l in out.splitlines() if l.strip()]
+    return lines
+
+
+# hyprland-dialog does not wrap: it cuts a line wider than its window (about 68 characters) off with
+# "...". So every line is wrapped here, and the dialog grows in height to fit.
+WIDTH = 60
+
+
+def wrap(text):
+    return "\n".join(textwrap.fill(line, WIDTH, break_long_words=False, break_on_hyphens=False) or line
+                     for line in text.split("\n"))
+
+
+def message(lines):
+    shown = lines[:SHOWN]
+    more = len(lines) - len(shown)
+    text = "%d update%s waiting:\n\n%s" % (len(lines), "" if len(lines) == 1 else "s", "\n".join(shown))
+    if more:
+        text += "\n... and %d more" % more
+    return wrap(text + "\n\nInstall now? You type your password in the window that opens; nothing is installed without it.")
+
+
+def busy(run=run):
+    """True while the screen is locked or an update is already running."""
+    for name in ("hyprlock", "omarchy-update"):
+        # omarchy-update as a whole word: not the bar's omarchy-update-available check.
+        pattern = name if name == "hyprlock" else r"bin/omarchy-update( |$)"
+        code, _ = run(["pgrep", "-x" if name == "hyprlock" else "-f", pattern], timeout=5)
+        if code == 0:
+            return True
+    return False
+
+
+def asked_today(today):
+    try:
+        with open(os.path.join(STATE_DIR, "last-asked")) as handle:
+            return handle.read().strip() == today.isoformat()
+    except OSError:
+        return False
+
+
+def mark_asked(today):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "last-asked"), "w") as handle:
+        handle.write(today.isoformat() + "\n")
+
+
+def ask(lines, run=run):
+    code, out = run(["hyprland-dialog", "--title", "System updates", "--apptitle", "Updates available",
+                     "--text", message(lines), "--buttons", "%s;%s" % (INSTALL, LATER)], timeout=24 * 3600)
+    return out.strip() if code == 0 else ""
+
+
+def launch_detached(cmd):
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return True
+    except OSError as exc:
+        print("update-prompt: %s: %s" % (cmd[0], exc), file=sys.stderr)
+        return False
+
+
+def terminal_open(run=run):
+    """True when Omarchy's update terminal (app id org.omarchy.terminal) is on screen."""
+    code, out = run(["hyprctl", "clients", "-j"], timeout=5)
+    try:
+        return code == 0 and any(c.get("class") == "org.omarchy.terminal" for c in json.loads(out or "[]"))
+    except ValueError:
+        return False
+
+
+def install(run=run, launch=launch_detached, wait=10.0, sleep=time.sleep):
+    """Open omarchy-update in Omarchy's floating terminal. The launcher lives as long as the terminal does,
+    so it is started detached, never waited for; success is the terminal window appearing."""
+    if not launch(["omarchy-launch-floating-terminal-with-presentation", "omarchy-update"]):
+        return False
+    waited = 0.0
+    while waited < wait:
+        if terminal_open(run):
+            return True
+        sleep(0.25)
+        waited += 0.25
+    print("update-prompt: the update terminal did not appear within %d s" % wait, file=sys.stderr)
+    return False
+
+
+def main(argv, today=None, run=run):
+    today = today or datetime.date.today()
+    if "--check" in argv:
+        lines = pending(run)
+        print("check failed" if lines is None else "\n".join(lines) or "no updates")
+        return 0 if lines is not None else 1
+    if "--test-install" in argv:
+        answer = ask(["(test: no updates are pending)",
+                      "Install now opens omarchy-update for real;",
+                      "it asks Continue? before it does anything."], run)
+        print("answer: %r" % answer)
+        if answer == INSTALL:
+            ok = install(run)
+            print("floating terminal with omarchy-update: %s" % ("opened" if ok else "FAILED to open"))
+            return 0 if ok else 1
+        return 0
+    if "--test-dialog" in argv:
+        answer = ask(["(test dialog: nothing will be installed)",
+                      "google-chrome 158.0.8127.36-1 -> 158.0.8127.88-1",
+                      "linux-omarchy 7.2.15-1 -> 7.2.15-4",
+                      "linux-omarchy-headers 7.2.15-1 -> 7.2.15-4",
+                      "mise-bin 2026.11.10-1 -> 2026.11.12-1",
+                      "yaru-icon-theme 26.10.3-3 -> 27.04.0-1",
+                      "yt-dlp 2026.10.26-1 -> 2026.11.23-1"], run)
+        print("answer: %r -> %s" % (answer, "would install" if answer == INSTALL else "would not install"))
+        return 0
+    force = "--now" in argv
+    if not force and asked_today(today):
+        return 0
+    if busy(run):
+        return 0
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock = open(os.path.join(STATE_DIR, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0                    # another prompt is open
+    lines = pending(run)
+    if lines is None:
+        print("update-prompt: the check failed; the next hourly run tries again", file=sys.stderr)
+        return 1
+    mark_asked(today)               # today's check is done, whatever the outcome
+    if not lines:
+        return 0
+    if ask(lines, run) == INSTALL:
+        return 0 if install(run) else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

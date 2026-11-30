@@ -1,0 +1,11 @@
+# Asks in a dialog whether to install pending system updates (see ~/.local/bin/update-prompt).
+[Unit]
+Description=Ask whether to install pending system updates
+PartOf=graphical-session.target
+After=graphical-session.target network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/update-prompt
+# The dialog waits for an answer; no timeout on the question itself.
+TimeoutStartSec=infinity

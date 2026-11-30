@@ -1,0 +1,13 @@
+# Hourly, so the first hour the machine is on and unlocked is caught; update-prompt itself
+# checks once a day and asks at most once a day.
+[Unit]
+Description=Daily check for system updates, with a question before anything is installed
+PartOf=graphical-session.target
+
+[Timer]
+OnStartupSec=10min
+OnUnitActiveSec=1h
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=graphical-session.target
